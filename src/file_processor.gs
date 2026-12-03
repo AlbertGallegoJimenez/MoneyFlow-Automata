@@ -16,16 +16,36 @@ const BANK_SIGNATURES = {
     "datetime,date,account_type"
   ],
   "Caixabank": [
-    "concepte;data;import;saldo"
+    "concepte;data;import;saldo",
+    "concepte,data,import,saldo"
   ],
   "MyInvestor": [
-    "fecha de operación;fecha de valor;concepto;importe;divisa"
+    "fecha de operación;fecha de valor;concepto;importe;divisa",
+    "fecha de operación,fecha de valor,concepto,importe,divisa"
   ]
 };
 
 /**
+ * Normaliza un texto de cabecera para comparaciones robustas:
+ * quita BOM, tildes/diacríticos (unificando NFC/NFD), comillas, CR y espacios extra.
+ * @param {string} text
+ * @returns {string}
+ */
+function _normalizeHeaderText(text) {
+  return String(text || "")
+    .replace(/^\ufeff/, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\r/g, '')
+    .replace(/"/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
  * Detecta el banco a partir de la primera línea del CSV.
- * Normaliza: elimina BOM, comillas, espacios extra y convierte a minúsculas.
+ * Normaliza: elimina BOM, comillas, tildes, espacios extra y convierte a minúsculas.
  * @param {string} csvContent - Contenido completo del CSV (ya sin BOM externo)
  * @returns {string|null} - Nombre del banco o null si no se reconoce
  */
@@ -37,12 +57,7 @@ function detectBank(csvContent) {
     return null;
   }
 
-  const firstLine = csvContent.split('\n')[0]
-    .replace(/\r/g, '')    // saltos de línea Windows
-    .replace(/"/g, '')      // comillas
-    .replace(/\s+/g, ' ')  // espacios múltiples
-    .trim()
-    .toLowerCase();
+  const firstLine = _normalizeHeaderText(csvContent.split('\n')[0]);
 
   if (!firstLine) {
     Logger.log("⚠️ detectBank: primera línea vacía tras normalizar.");
@@ -51,7 +66,7 @@ function detectBank(csvContent) {
 
   for (const [bankName, signatures] of Object.entries(BANK_SIGNATURES)) {
     for (const sig of signatures) {
-      if (firstLine.startsWith(sig.toLowerCase())) {
+      if (firstLine.startsWith(_normalizeHeaderText(sig))) {
         return bankName;
       }
     }
@@ -68,7 +83,7 @@ function processFolderCSVs() {
 
   const folder = DriveApp.getFolderById(CONFIG.DROPZONE_FOLDER_ID);
   const processedFolder = DriveApp.getFolderById(CONFIG.PROCESSED_FOLDER_ID);
-  const files = folder.getFilesByType(MimeType.CSV);
+  const files = folder.getFiles();
 
   const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.CASH_FLOW_SHEET_NAME);
   const existingHashes = getExistingHashes(sheet);
@@ -76,16 +91,18 @@ function processFolderCSVs() {
 
   while (files.hasNext()) {
     const file = files.next();
+    const isCsvFile = file.getMimeType() === MimeType.CSV || file.getName().toLowerCase().endsWith('.csv');
+    if (!isCsvFile) continue;
 
     // getDataAsString puede fallar con archivos corruptos o encodings no soportados,
-    // o devolver cadena vacía sin lanzar excepción (archivo vacío o ilegible)
+    // devolver cadena vacía, o incluir '\uFFFD' si el archivo está en ISO-8859-1/Windows-1252
     let csvContent;
     try {
       csvContent = file.getBlob().getDataAsString('UTF-8').replace(/^\ufeff/, "");
 
-      // Si UTF-8 devuelve vacío, reintentamos con ISO-8859-1 antes de rendirse
-      if (!csvContent || csvContent.trim().length === 0) {
-        logEvent("INFO", `Archivo "${file.getName()}" vacío en UTF-8, reintentando con ISO-8859-1...`);
+      // Si UTF-8 devuelve vacío o caracteres de reemplazo (), reintentamos con ISO-8859-1
+      if (!csvContent || csvContent.trim().length === 0 || csvContent.includes('\uFFFD')) {
+        logEvent("INFO", `Archivo "${file.getName()}" vacío o con caracteres inválidos en UTF-8, reintentando con ISO-8859-1...`);
         csvContent = file.getBlob().getDataAsString('ISO-8859-1').replace(/^\ufeff/, "");
       }
     } catch (e) {
@@ -413,8 +430,9 @@ function parseCaixabankCSV(rawString) {
 // PARSER 3: MYINVESTOR
 // ==========================================
 function parseMyInvestorCSV(rawString) {
-  const delimiter = detectDelimiter(rawString);
-  const csvData = Utilities.parseCsv(rawString, delimiter);
+  const cleanRaw = rawString.replace(/^\ufeff/, "");
+  const delimiter = detectDelimiter(cleanRaw);
+  const csvData = Utilities.parseCsv(cleanRaw, delimiter);
 
   if (csvData.length < 2) {
     Logger.log("⚠️ MyInvestor: CSV vacío o sin datos.");
@@ -422,9 +440,9 @@ function parseMyInvestorCSV(rawString) {
   }
 
   // Mapa de headers por nombre (consistente con la mejora de Caixabank)
-  const headerRow = csvData[0].map(h => h.trim().toLowerCase());
+  const headerRow = csvData[0].map(h => _normalizeHeaderText(h));
   const colIndex = {
-    date:    headerRow.indexOf("fecha de operación"),
+    date:    headerRow.indexOf("fecha de operacion"),
     concept: headerRow.indexOf("concepto"),
     amount:  headerRow.indexOf("importe")
   };
@@ -458,9 +476,18 @@ function parseMyInvestorCSV(rawString) {
       Logger.log("⚠️ MyInvestor: Fecha con formato inesperado en fila " + i + ": " + rawDate);
       continue;
     }
-    const cleanDate = `${dateParts[2]}-${dateParts[1]}-${dateParts[0]}`;
+    const cleanDate = `${dateParts[2]}-${dateParts[1].padStart(2, '0')}-${dateParts[0].padStart(2, '0')}`;
 
-    const cleanAmountStr = rawAmount.replace(',', '.');
+    let cleanAmountStr = rawAmount.replace(/EUR|€/gi, '').replace(/\s+/g, '');
+    if (cleanAmountStr.includes(',') && cleanAmountStr.includes('.')) {
+      if (cleanAmountStr.lastIndexOf(',') > cleanAmountStr.lastIndexOf('.')) {
+        cleanAmountStr = cleanAmountStr.replace(/\./g, '').replace(',', '.');
+      } else {
+        cleanAmountStr = cleanAmountStr.replace(/,/g, '');
+      }
+    } else {
+      cleanAmountStr = cleanAmountStr.replace(',', '.');
+    }
     const amountFloat = parseFloat(cleanAmountStr);
     if (isNaN(amountFloat)) {
       Logger.log("⚠️ MyInvestor: Importe no parseable en fila " + i + ": " + rawAmount);
